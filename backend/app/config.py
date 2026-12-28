@@ -42,6 +42,11 @@ BARGE_IN_MIN_WORDS = int(_f("BARGE_IN_MIN_WORDS", 2))
 # RMS (0..1 of full scale) the mic must average over the last ~0.8s for speech to
 # count as a barge-in. Filters soft background noise that Deepgram may still transcribe.
 BARGE_IN_MIN_RMS = _f("BARGE_IN_MIN_RMS", 0.015)
+# Local endpointing: end the turn ourselves after this much mic quiet, once Deepgram has
+# transcribed past the end of speech. Deepgram's speech_final often doesn't fire for Hindi,
+# leaving only the slower UtteranceEnd (>=1 s). Frames under ENDPOINT_MIN_RMS count as quiet.
+LOCAL_ENDPOINT_MS = _f("LOCAL_ENDPOINT_MS", 500)
+ENDPOINT_MIN_RMS = _f("ENDPOINT_MIN_RMS", 0.008)
 MAX_HISTORY_MESSAGES = 20
 
 

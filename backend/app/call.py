@@ -48,11 +48,12 @@ class EnergyMeter:
         self.frames: deque[tuple[float, float]] = deque()
         self.last_voiced_t = 0.0
 
-    def update(self, pcm: bytes) -> None:
+    def update(self, pcm: bytes) -> bool:
+        """Record one mic frame; returns True if it was voiced (above threshold)."""
         samples = array("h")
         samples.frombytes(pcm[: len(pcm) - len(pcm) % 2])
         if not samples:
-            return
+            return False
         rms = math.sqrt(sum(s * s for s in samples) / len(samples)) / 32768
         now = time.perf_counter()
         self.frames.append((now, rms))
@@ -60,6 +61,8 @@ class EnergyMeter:
             self.frames.popleft()
         if rms >= self.threshold:
             self.last_voiced_t = now
+            return True
+        return False
 
     def recent_mean(self, window_s: float = 0.8) -> float:
         now = time.perf_counter()
@@ -85,7 +88,13 @@ class CallSession:
         self.end_after_response: int | None = None
         self.silence_task: asyncio.Task | None = None
         self.silence_stage = 0
-        self.energy = EnergyMeter(config.BARGE_IN_MIN_RMS)
+        self.energy = EnergyMeter(config.ENDPOINT_MIN_RMS)
+        # Audio-clock bookkeeping (seconds of mic audio streamed to Deepgram).
+        self.interim_text = ""                # latest not-yet-final words
+        self.audio_s = 0.0
+        self.last_voiced_audio_s = 0.0
+        self.transcribed_until = 0.0          # Deepgram has returned results up to here
+        self.consumed_until = 0.0             # audio before this already belongs to a finished turn
         self.closed = False
         self.closing = False                  # set as soon as hang-up starts
         self._reported_errors: set[tuple[str, str]] = set()
@@ -132,6 +141,7 @@ class CallSession:
             asyncio.create_task(self._client_loop(), name="client"),
             asyncio.create_task(self._deepgram_loop(), name="deepgram"),
             asyncio.create_task(self._keepalive_loop(), name="keepalive"),
+            asyncio.create_task(self._endpoint_loop(), name="endpoint"),
         ]
         await self.send({"type": "ready", "sample_rate": config.TTS_SAMPLE_RATE})
         await self.send({"type": "status", "status": "Listening"})
@@ -185,7 +195,10 @@ class CallSession:
                 if msg["type"] == "websocket.disconnect":
                     return
                 if (data := msg.get("bytes")) is not None:
-                    self.energy.update(data)
+                    secs = len(data) / (2 * config.MIC_SAMPLE_RATE)
+                    if self.energy.update(data):
+                        self.last_voiced_audio_s = self.audio_s + secs
+                    self.audio_s += secs
                     with contextlib.suppress(Exception):
                         await self.dg.send(data)
                 elif (text := msg.get("text")) is not None:
@@ -223,6 +236,23 @@ class CallSession:
         if not self.closing:
             await self.error("deepgram", "Speech-to-text connection closed", fatal=True)
 
+    async def _endpoint_loop(self) -> None:
+        """End the turn after LOCAL_ENDPOINT_MS of mic quiet, without waiting for Deepgram's
+        speech_final / UtteranceEnd. Waits until Deepgram has transcribed past the last voiced
+        audio so trailing words are not cut off."""
+        quiet_s = config.LOCAL_ENDPOINT_MS / 1000
+        while True:
+            await asyncio.sleep(0.05)
+            if self.state != "Listening" or not (self.pending_final or self.interim_text):
+                continue
+            if self.response_task and not self.response_task.done():
+                continue
+            if time.perf_counter() - self.energy.last_voiced_t < quiet_s:
+                continue
+            if self.transcribed_until < self.last_voiced_audio_s:
+                continue
+            await self._finish_utterance("local_silence", include_interim=True)
+
     async def _keepalive_loop(self) -> None:
         while True:
             await asyncio.sleep(5)
@@ -234,6 +264,15 @@ class CallSession:
         alt = (msg.get("channel", {}).get("alternatives") or [{}])[0]
         text = (alt.get("transcript") or "").strip()
         is_final = bool(msg.get("is_final"))
+        start = float(msg.get("start") or 0)
+        self.transcribed_until = max(self.transcribed_until, start + float(msg.get("duration") or 0))
+        if start < self.consumed_until - 0.01:
+            # Overlaps audio already answered (e.g. Deepgram's late final after a local
+            # endpoint): keep only words spoken after that turn ended.
+            words = [w for w in alt.get("words") or [] if float(w.get("start", 0)) >= self.consumed_until - 0.02]
+            text = " ".join(w.get("punctuated_word") or w.get("word", "") for w in words).strip()
+        if is_final:
+            self.interim_text = ""
         if text:
             if self.state in ("Thinking", "Speaking"):
                 if not self._is_real_speech(text, is_final, alt.get("confidence", 1.0)):
@@ -247,6 +286,8 @@ class CallSession:
                              "text": " ".join([*self.pending_final, text]), "final": False})
             if is_final:
                 self.pending_final.append(text)
+            else:
+                self.interim_text = text
         if msg.get("speech_final") and self.pending_final:
             await self._finish_utterance("speech_final")
 
@@ -256,11 +297,14 @@ class CallSession:
         loud_enough = self.energy.recent_mean() >= config.BARGE_IN_MIN_RMS
         return enough_words and loud_enough and confidence >= 0.5
 
-    async def _finish_utterance(self, trigger: str = "") -> None:
+    async def _finish_utterance(self, trigger: str = "", include_interim: bool = False) -> None:
         if self.response_task and not self.response_task.done():
             await self.interrupt()  # folds an unspoken earlier reply's text back in
-        text = " ".join(self.pending_final).strip()
+        parts = [*self.pending_final, self.interim_text] if include_interim else self.pending_final
+        text = " ".join(p for p in parts if p).strip()
         self.pending_final = []
+        self.interim_text = ""
+        self.consumed_until = max(self.consumed_until, self.transcribed_until)
         if not text:
             return
         now = time.perf_counter()
@@ -298,7 +342,7 @@ class CallSession:
 
     async def _silence_timer(self) -> None:
         await asyncio.sleep(config.SILENCE_TIMEOUT_S)
-        if self.pending_final or self.state != "Listening":
+        if self.pending_final or self.interim_text or self.state != "Listening":
             return
         self.silence_task = None
         if self.silence_stage == 0:
