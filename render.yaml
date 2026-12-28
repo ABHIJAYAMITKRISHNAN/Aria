@@ -1,0 +1,26 @@
+# Render Blueprint for the Aria backend (FastAPI + WebSocket voice pipeline).
+# New > Blueprint > pick this repo. Fill the secrets in the dashboard (sync: false).
+services:
+  - type: web
+    name: aria-backend
+    runtime: docker
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: DEEPGRAM_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: CARTESIA_API_KEY
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false   # e.g. https://your-frontend.vercel.app
+    # SQLite on the free plan is ephemeral (reset on each deploy/restart). For persistent call
+    # history use a paid plan with a disk and set DATABASE_PATH=/var/data/aura.db:
+    # disk:
+    #   name: aria-data
+    #   mountPath: /var/data
+    #   sizeGB: 1

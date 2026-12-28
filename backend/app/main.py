@@ -24,6 +24,7 @@ async def lifespan(app: FastAPI):
     init_db()
     if missing := config.missing_keys():
         log.warning("Missing API keys in .env: %s (voice calls will fail)", ", ".join(missing))
+    log.info("Allowed origins: %s", ", ".join(config.ALLOWED_ORIGINS))
     # One pooled client keeps TLS connections to Groq and Cartesia warm across turns.
     app.state.http = httpx.AsyncClient(limits=httpx.Limits(max_keepalive_connections=20))
     yield
@@ -34,7 +35,7 @@ app = FastAPI(title="Aria — Aura Skincare Voice Support API", lifespan=lifespa
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=config.ALLOWED_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -123,4 +124,10 @@ async def tts_preview(req: PreviewRequest):
 
 @app.websocket("/ws/call")
 async def ws_call(ws: WebSocket):
+    # CORS doesn't apply to WebSockets, so check the origin here: otherwise any website
+    # could open calls that spend this server's Deepgram / Groq / Cartesia credits.
+    if not config.origin_allowed(ws.headers.get("origin")):
+        log.warning("rejected WebSocket from origin %r", ws.headers.get("origin"))
+        await ws.close(code=1008)
+        return
     await CallSession(ws, ws.app.state.http).run()

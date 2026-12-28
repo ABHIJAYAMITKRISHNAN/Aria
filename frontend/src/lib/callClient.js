@@ -1,3 +1,5 @@
+import { wsUrl } from './api'
+
 // Owns the mic, the WebSocket to /ws/call and the audio playback queue.
 // UI subscribes via callbacks; no API keys ever reach the browser.
 
@@ -75,8 +77,7 @@ export class CallClient {
     mute.gain.value = 0
     src.connect(this.worklet).connect(mute).connect(this.ctx.destination) // keeps the node pulled
 
-    const proto = location.protocol === 'https:' ? 'wss' : 'ws'
-    this.ws = new WebSocket(`${proto}://${location.host}/ws/call`)
+    this.ws = new WebSocket(wsUrl('/ws/call'))
     this.ws.binaryType = 'arraybuffer'
 
     await new Promise((resolve, reject) => {
@@ -85,7 +86,7 @@ export class CallClient {
       this.ws.onerror = () => {}
       this.ws.onclose = () => {
         clearTimeout(timer)
-        reject(new Error('Could not reach the voice server. Is the backend running on port 8000?'))
+        reject(new Error('Could not reach the voice server. Is the backend running?'))
       }
       this.ws.onmessage = (ev) => {
         if (typeof ev.data === 'string') {

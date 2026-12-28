@@ -51,6 +51,15 @@ MAX_HISTORY_MESSAGES = 30
 MAX_TOOL_STEPS = 4
 
 
+# Frontend origins allowed to call the API and open voice calls, comma-separated, e.g.
+# "https://aria.vercel.app,http://localhost:5173". "*" (the default) allows any origin.
+ALLOWED_ORIGINS = [o.strip().rstrip("/") for o in os.getenv("ALLOWED_ORIGINS", "*").split(",") if o.strip()] or ["*"]
+
+
+def origin_allowed(origin: str | None) -> bool:
+    return "*" in ALLOWED_ORIGINS or (origin or "").rstrip("/") in ALLOWED_ORIGINS
+
+
 def missing_keys() -> list[str]:
     return [k for k, v in {
         "DEEPGRAM_API_KEY": DEEPGRAM_API_KEY,

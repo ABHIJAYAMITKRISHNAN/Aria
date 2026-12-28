@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { LANGUAGES, LENGTHS, MAX_CUSTOM_CHARS, SPEED, TONES, VOICES } from '../lib/voiceSettings'
+import { apiUrl } from '../lib/api'
 
 function Segmented({ options, value, onChange, label }) {
   return (
@@ -54,7 +55,7 @@ export default function VoiceControlPanel({ settings, update, reset, inCall, app
     audioRef.current?.pause()
     setPreviewing(voiceId)
     try {
-      const r = await fetch('/api/tts/preview', {
+      const r = await fetch(apiUrl('/api/tts/preview'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         // Rendered at 1.0; speed is applied here exactly as during calls (pitch-preserving).

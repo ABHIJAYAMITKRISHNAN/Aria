@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import CallRecordView from './CallRecordView'
 import { label } from '../lib/format'
 import { Badge } from './RecordBadges'
+import { apiUrl } from '../lib/api'
 
 const fmtDate = (iso) => new Date(iso).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })
 
@@ -13,7 +14,7 @@ export default function CallHistory({ version }) {
 
   const loadList = useCallback(
     () =>
-      fetch('/api/calls')
+      fetch(apiUrl('/api/calls'))
         .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
         .then((d) => { setCalls(d); setError(null) })
         .catch(() => setError('Could not load call history. Is the backend running?')),
@@ -23,7 +24,7 @@ export default function CallHistory({ version }) {
 
   const open = (id) => {
     setLoadingId(id)
-    fetch(`/api/calls/${id}`)
+    fetch(apiUrl(`/api/calls/${id}`))
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then(setSelected)
       .catch(() => setError(`Could not load ${id}.`))

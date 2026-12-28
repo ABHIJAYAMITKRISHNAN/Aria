@@ -3,6 +3,7 @@ import { label } from '../lib/format'
 import BarList from './BarList'
 import CallRecordView from './CallRecordView'
 import { Badge } from './RecordBadges'
+import { apiUrl } from '../lib/api'
 
 const POLL_MS = 30000 // also pick up calls finished in other tabs
 const SENTIMENT_COLOR = { POSITIVE: 'var(--diverging-pos)', NEUTRAL: 'var(--diverging-mid)', NEGATIVE: 'var(--diverging-neg)' }
@@ -38,7 +39,7 @@ function RecordModal({ callId, onClose }) {
   const [error, setError] = useState(null)
   useEffect(() => {
     let live = true
-    fetch(`/api/calls/${callId}`)
+    fetch(apiUrl(`/api/calls/${callId}`))
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((c) => live && setCall(c))
       .catch((e) => live && setError(`Could not load ${callId}: ${e.message}`))
@@ -69,7 +70,7 @@ export default function ManagerDashboard({ version, active }) {
 
   const load = useCallback(
     () =>
-      fetch('/api/analytics')
+      fetch(apiUrl('/api/analytics'))
         .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
         .then((d) => { setData(d); setError(null); setUpdatedAt(new Date()) })
         .catch(() => setError('Could not load analytics. Is the backend running?')),

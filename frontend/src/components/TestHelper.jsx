@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import { apiUrl } from '../lib/api'
 
 export default function TestHelper({ ordersVersion }) {
   const [orders, setOrders] = useState([])
@@ -7,16 +8,16 @@ export default function TestHelper({ ordersVersion }) {
 
   const load = useCallback(
     () =>
-      fetch('/api/orders')
+      fetch(apiUrl('/api/orders'))
         .then((r) => (r.ok ? r.json() : Promise.reject()))
         .then((d) => { setOrders(d); setError(null) })
-        .catch(() => setError('Backend not reachable on :8000')),
+        .catch(() => setError('Backend not reachable. Is it running?')),
     [],
   )
 
   const reset = () => {
     setResetting(true)
-    fetch('/api/orders/reset', { method: 'POST' })
+    fetch(apiUrl('/api/orders/reset'), { method: 'POST' })
       .then((r) => (r.ok ? r.json() : Promise.reject()))
       .then((d) => { setOrders(d.orders); setError(null) })
       .catch(() => setError('Reset failed. Is the backend running?'))

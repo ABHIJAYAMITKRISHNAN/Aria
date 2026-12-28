@@ -1,10 +1,12 @@
 import json
+import os
 import sqlite3
 from pathlib import Path
 
 from data.seed_orders import SEED_ORDERS
 
-DB_PATH = Path(__file__).resolve().parent.parent / "aura.db"
+# Override with DATABASE_PATH to keep data on a persistent disk (e.g. /var/data/aura.db on Render).
+DB_PATH = Path(os.getenv("DATABASE_PATH") or Path(__file__).resolve().parent.parent / "aura.db")
 
 COLUMNS = [
     "order_id", "customer_name", "phone_last4", "items", "amount",
