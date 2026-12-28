@@ -1,1 +1,10 @@
 @import "tailwindcss";
+
+/* Chart color roles (reference palette): single series = blue; sentiment polarity uses the
+   blue <-> red diverging pair with a gray neutral. Text never wears these colors. */
+:root {
+  --series-1: #2a78d6;
+  --diverging-pos: #2a78d6;
+  --diverging-mid: #b5b3ad;
+  --diverging-neg: #e34948;
+}

@@ -5,6 +5,7 @@ import { toWire } from '../lib/voiceSettings'
 import CallHistory from './CallHistory'
 import CallRecordView from './CallRecordView'
 import ErrorBanners from './ErrorBanners'
+import ManagerDashboard from './ManagerDashboard'
 import HandoffCard from './HandoffCard'
 import StatusBadge from './StatusBadge'
 import TestHelper from './TestHelper'
@@ -19,7 +20,12 @@ export default function CallPanel() {
     status, messages, errors, dismissError, tools, handoff, ordersVersion, applied,
     record, recordState, historyVersion, start, end, updateSettings,
   } = useCall()
-  const [tab, setTab] = useState('live')
+  const TABS = ['live', 'history', 'dashboard']
+  const [tab, setTabState] = useState(() => (TABS.includes(location.hash.slice(1)) ? location.hash.slice(1) : 'live'))
+  const setTab = (t) => {
+    setTabState(t)
+    history.replaceState(null, '', t === 'live' ? location.pathname : `#${t}`) // deep link to a tab
+  }
   const { settings, update, reset } = useVoiceSettings()
   const inCall = status !== 'Idle'
   const live = LIVE.has(status)
@@ -46,7 +52,7 @@ export default function CallPanel() {
     <section>
       <ErrorBanners errors={errors} onDismiss={dismissError} />
       <nav className="mb-4 flex gap-1 rounded-lg bg-slate-100 p-1 text-sm sm:w-fit" role="tablist">
-        {[['live', 'Live Call'], ['history', 'Call History']].map(([id, text]) => (
+        {[['live', 'Live Call'], ['history', 'Call History'], ['dashboard', 'Manager Dashboard']].map(([id, text]) => (
           <button
             key={id}
             role="tab"
@@ -59,6 +65,7 @@ export default function CallPanel() {
         ))}
       </nav>
       {tab === 'history' && <CallHistory version={historyVersion} />}
+      {tab === 'dashboard' && <ManagerDashboard version={historyVersion} active />}
       <div className={`grid gap-4 lg:grid-cols-[1fr_21rem] ${tab === 'live' ? '' : 'hidden'}`}>
         <div className="min-w-0 space-y-4">
           <div className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 bg-white p-4">

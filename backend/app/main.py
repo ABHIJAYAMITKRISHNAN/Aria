@@ -11,6 +11,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel
 
 from app import config, prompts, tts
+from app.analytics import compute_analytics
 from app.call import CallSession
 from app.db import fetch_orders, get_call, get_conn, init_db, list_calls, reset_orders
 
@@ -56,6 +57,13 @@ def reset():
         reset_orders(conn)
         orders = fetch_orders(conn)
     return {"message": "Orders restored to original state", "count": len(orders), "orders": orders}
+
+
+@app.get("/api/analytics")
+def analytics():
+    """Live manager-dashboard metrics over all saved calls."""
+    with get_conn() as conn:
+        return compute_analytics(conn)
 
 
 @app.get("/api/calls")

@@ -5,7 +5,11 @@ const fmtLatency = (ms) => (ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(2)} 
 
 export default function Transcript({ messages }) {
   const end = useRef(null)
-  useEffect(() => end.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }), [messages])
+  // Braces matter: newer browsers return a Promise from scrollIntoView, and React would
+  // treat an implicitly returned value as a cleanup function and crash.
+  useEffect(() => {
+    end.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+  }, [messages])
 
   return (
     <div className="h-96 overflow-y-auto rounded-xl border border-slate-200 bg-white p-4">
