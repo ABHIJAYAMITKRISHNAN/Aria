@@ -2,7 +2,9 @@
 
 Browser -> server messages
   binary                       PCM16 mono, 16 kHz mic audio
-  {"type":"start","voice_id","speed","language","custom_instructions"}   first message
+  {"type":"start", <settings>}          first message; settings = voice_id, speed, language,
+                                       tone, reply_length, custom_instructions (all optional)
+  {"type":"update_settings", <settings>}  mid-call change, applies from Aria's next reply
   {"type":"playback_done","response_id"}  browser finished playing a response
   {"type":"end_call"}
 
@@ -16,6 +18,7 @@ Server -> browser messages
   {"type":"metrics","response_id","response_time_ms"}
   {"type":"audio_end","response_id"}  no more audio for this response
   {"type":"stop_audio","response_id"} barge-in: drop queued audio now
+  {"type":"settings_applied","settings","changed"}  ack for start/update_settings
   {"type":"tool_call","name","args","result"}   a tool the LLM ran (for the Tools Used feed)
   {"type":"orders_updated"}            an order changed in SQLite (UI refreshes)
   {"type":"handoff","customer_name","order_id","reason","summary"}
@@ -42,6 +45,8 @@ from app.text_utils import has_devanagari, is_hindi_or_hinglish, sentence_chunks
 
 log = logging.getLogger("aria.call")
 LANGUAGE_MODES = {"auto", "en", "hi", "hinglish"}
+TONES = {"friendly", "formal", "empathetic"}
+REPLY_LENGTHS = {"short", "detailed"}
 VOICE_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
@@ -85,6 +90,8 @@ class CallSession:
         self.lang = "en"                      # language of the customer's last utterance
         self.language_mode = "auto"           # or a fixed language chosen in the UI
         self.custom_instructions = ""
+        self.tone = "friendly"
+        self.reply_length = "short"
         self.tool_ctx = ToolContext()
         self.end_reason = "silence"
         self.history: list[dict] = []
@@ -154,6 +161,7 @@ class CallSession:
             asyncio.create_task(self._endpoint_loop(), name="endpoint"),
         ]
         await self.send({"type": "ready", "sample_rate": config.TTS_SAMPLE_RATE})
+        await self.send({"type": "settings_applied", "settings": self.settings(), "changed": []})
         await self.send({"type": "status", "status": "Listening"})
         self.start_response(fixed=prompts.GREETING)
         try:
@@ -169,20 +177,40 @@ class CallSession:
         msg = json.loads(await asyncio.wait_for(self.ws.receive_text(), timeout=10))
         if msg.get("type") != "start":
             raise RuntimeError("Expected a start message")
-        if isinstance(msg.get("voice_id"), str) and VOICE_ID_RE.match(msg["voice_id"]):
-            self.voice_id = msg["voice_id"]
-        with contextlib.suppress(TypeError, ValueError):
-            self.speed = min(config.SPEED_MAX, max(config.SPEED_MIN, float(msg.get("speed", self.speed))))
-        if msg.get("language") in LANGUAGE_MODES:
-            self.language_mode = msg["language"]
-            if self.language_mode != "auto":
-                self.lang = "en" if self.language_mode == "en" else "hi"
-        if isinstance(msg.get("custom_instructions"), str):
-            self.custom_instructions = msg["custom_instructions"][:2000]
+        self._apply_settings(msg)
         try:
             self.dg = await stt.connect_deepgram()
         except Exception as e:
             raise RuntimeError(f"Could not connect to Deepgram speech-to-text: {e}") from e
+
+    # ---------- settings ----------
+    def settings(self) -> dict:
+        return {"voice_id": self.voice_id, "speed": self.speed, "language": self.language_mode,
+                "tone": self.tone, "reply_length": self.reply_length,
+                "custom_instructions": self.custom_instructions}
+
+    def _apply_settings(self, msg: dict) -> list[str]:
+        """Validate and apply any settings present in msg; returns the names that changed.
+        Everything applies from Aria's next reply (a reply in progress keeps its voice/speed)."""
+        before = self.settings()
+        voice = msg.get("voice_id")
+        if isinstance(voice, str) and VOICE_ID_RE.match(voice) and (voice in tts.VOICES or voice == config.CARTESIA_DEFAULT_VOICE_ID):
+            self.voice_id = voice
+        with contextlib.suppress(TypeError, ValueError):
+            if "speed" in msg:
+                self.speed = round(min(config.SPEED_MAX, max(config.SPEED_MIN, float(msg["speed"]))), 2)
+        if msg.get("language") in LANGUAGE_MODES:
+            self.language_mode = msg["language"]
+            if self.language_mode != "auto":
+                self.lang = "en" if self.language_mode == "en" else "hi"
+        if msg.get("tone") in TONES:
+            self.tone = msg["tone"]
+        if msg.get("reply_length") in REPLY_LENGTHS:
+            self.reply_length = msg["reply_length"]
+        if isinstance(msg.get("custom_instructions"), str):
+            self.custom_instructions = msg["custom_instructions"].strip()[:2000]
+        after = self.settings()
+        return [k for k in after if after[k] != before[k]]
 
     async def _close(self) -> None:
         if self.closed or self.closing:
@@ -228,6 +256,11 @@ class CallSession:
         kind = msg.get("type")
         if kind == "end_call":
             await self._end_call("user")
+        elif kind == "update_settings":
+            changed = self._apply_settings(msg)
+            if changed:
+                log.info("settings updated mid-call: %s", {k: self.settings()[k] for k in changed})
+            await self.send({"type": "settings_applied", "settings": self.settings(), "changed": changed})
         elif kind == "playback_done" and msg.get("response_id") == self.response_id:
             if self.response_task and not self.response_task.done():
                 return  # still generating; a later audio_end will follow
@@ -406,7 +439,8 @@ class CallSession:
         prior = [m for m in self.history[:-1] if m["role"] == "assistant" and m.get("content")]
         self.tool_ctx.last_user_text = user_text or ""
         self.tool_ctx.last_assistant_text = prior[-1]["content"] if prior else ""
-        system = prompts.build_system_prompt(self.language_mode, self.custom_instructions)
+        system = prompts.build_system_prompt(self.language_mode, self.custom_instructions,
+                                             self.tone, self.reply_length)
         produced = False
         try:
             for _step in range(config.MAX_TOOL_STEPS):
@@ -466,10 +500,10 @@ class CallSession:
             self.end_reason = "handoff"
             self.end_after_response = rid  # hang up once the goodbye has played
 
-    async def _tts_into(self, sentence: str, out: asyncio.Queue) -> None:
+    async def _tts_into(self, sentence: str, out: asyncio.Queue, voice_id: str, speed: float) -> None:
         language = "hi" if has_devanagari(sentence) or self.lang == "hi" else "en"
         try:
-            async for pcm in tts.synthesize(self.http, sentence, language, self.voice_id, self.speed):
+            async for pcm in tts.synthesize(self.http, sentence, language, voice_id, speed):
                 await out.put(pcm)
         except Exception as e:  # report, keep the call alive
             await out.put(e)
@@ -484,12 +518,13 @@ class CallSession:
         first_audio = False
         ordered: asyncio.Queue = asyncio.Queue(maxsize=2)  # TTS lookahead of ~2 sentences
         tts_tasks: list[asyncio.Task] = []
+        voice_id, speed = self.voice_id, self.speed  # fixed for this reply; changes apply to the next
 
         async def produce():
             try:
                 async for sentence in self._sentences(rid, user_text, fixed_text):
                     q: asyncio.Queue = asyncio.Queue()
-                    tts_tasks.append(asyncio.create_task(self._tts_into(sentence, q)))
+                    tts_tasks.append(asyncio.create_task(self._tts_into(sentence, q, voice_id, speed)))
                     await ordered.put((sentence, q))
             finally:
                 await ordered.put(None)

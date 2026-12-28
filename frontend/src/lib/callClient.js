@@ -17,7 +17,7 @@ export class CallClient {
     this.ended = false
   }
 
-  async start({ voiceId, speed, language }) {
+  async start(settings) {
     try {
       this.stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
@@ -47,7 +47,7 @@ export class CallClient {
 
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('Timed out connecting to the voice server.')), CONNECT_TIMEOUT_MS)
-      this.ws.onopen = () => this.ws.send(JSON.stringify({ type: 'start', voice_id: voiceId, speed, language }))
+      this.ws.onopen = () => this.ws.send(JSON.stringify({ type: 'start', ...settings }))
       this.ws.onerror = () => {}
       this.ws.onclose = () => {
         clearTimeout(timer)
@@ -79,6 +79,13 @@ export class CallClient {
     this.worklet.port.onmessage = (ev) => {
       if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(ev.data)
     }
+  }
+
+  /** Mid-call settings change (wire format); applies from Aria's next reply. */
+  updateSettings(settings) {
+    if (this.ended || this.ws?.readyState !== WebSocket.OPEN) return false
+    this.ws.send(JSON.stringify({ type: 'update_settings', ...settings }))
+    return true
   }
 
   end() {

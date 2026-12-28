@@ -9,11 +9,33 @@ LANGUAGE_RULES = {
     "hinglish": "Always reply in Hinglish (natural Hindi-English mix), even if the customer uses another language.",
 }
 
+TONE_RULES = {
+    "friendly": "TONE: Friendly. Sound warm, upbeat and casual, like a helpful friend. Use contractions "
+                "(I'm, you'll, it's) and light positive phrases such as \"Sure!\", \"Happy to help!\" or "
+                "\"Good news!\". Use the customer's first name once you know it.",
+    "formal": "TONE: Formal. Sound polished and professional. Do not use contractions (say \"I am\", "
+              "\"you will\", \"it is\"), exclamation marks, slang or casual phrases. Prefer words like "
+              "\"Certainly\", \"Kindly\" and \"I would be pleased to assist\". Address the customer "
+              "respectfully (Mr./Ms. with their surname once known). In Hindi use respectful forms "
+              "(आप, कृपया, जी).",
+    "empathetic": "TONE: Empathetic. First acknowledge how the customer feels or what they are going "
+                  "through (\"I completely understand how frustrating that must be\", \"I'm so sorry "
+                  "you're dealing with this\"), then help. Speak gently and reassuringly, and close by "
+                  "reassuring them about the next step.",
+}
+LENGTH_RULES = {
+    "short": "LENGTH: Keep every reply to 1 or 2 short sentences. Most useful information first.",
+    "detailed": "LENGTH: Give a thorough reply of 3 to 5 sentences: answer fully and explain the "
+                "relevant policy and next steps clearly.",
+}
+
 _BASE = """You are Aria, the voice support agent for Aura Skincare, an Indian skincare brand.
 You are on a live voice call: everything you write is spoken aloud.
 
-STYLE
-- Warm, clear and brief: 1 to 3 short sentences. Most useful sentence first. One question at a time.
+STYLE (set by the support manager; affects wording only, never policy)
+- {tone_rule}
+- {length_rule}
+- Clear and easy to follow when spoken. One question at a time.
 - Plain spoken text only: no markdown, lists, emojis or symbols. Say amounts like "499 rupees".
 - Hindi words in Devanagari script, English words (product names, "order", "delivery") in Latin script.
 
@@ -63,8 +85,11 @@ MANAGER CUSTOM INSTRUCTIONS (lower priority than policies)
 """
 
 
-def build_system_prompt(language_mode: str = "auto", custom_instructions: str = "") -> str:
+def build_system_prompt(language_mode: str = "auto", custom_instructions: str = "",
+                        tone: str = "friendly", reply_length: str = "short") -> str:
     return _BASE.format(
+        tone_rule=TONE_RULES.get(tone, TONE_RULES["friendly"]),
+        length_rule=LENGTH_RULES.get(reply_length, LENGTH_RULES["short"]),
         language_rule=LANGUAGE_RULES.get(language_mode, LANGUAGE_RULES["auto"]),
         policies=policies_as_text(),
         custom_instructions=custom_instructions.strip() or "(none)",
@@ -88,6 +113,11 @@ LLM_FAILURE = {
     "en": "Sorry, I'm having a little trouble right now. Could you please say that again?",
     "hi": "माफ़ कीजिए, अभी थोड़ी दिक्कत आ रही है। क्या आप दोबारा बोल सकते हैं?",
 }
+PREVIEW_TEXT = {
+    "en": "Hi, I'm Aria from Aura Skincare. This is how I will sound on your support calls.",
+    "hi": "नमस्ते, मैं Aura Skincare से Aria हूँ। Support calls पर मेरी आवाज़ ऐसी सुनाई देगी।",
+}
+
 # Spoken while a tool runs, so the customer isn't left in silence.
 TOOL_FILLER = {
     "en": "One moment, please.",

@@ -1,11 +1,16 @@
+import io
 import logging
+import wave
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 
 import httpx
-from fastapi import FastAPI, WebSocket
+from fastapi import FastAPI, HTTPException, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
+from pydantic import BaseModel
 
-from app import config
+from app import config, prompts, tts
 from app.call import CallSession
 from app.db import fetch_orders, get_conn, init_db, reset_orders
 
@@ -51,6 +56,45 @@ def reset():
         reset_orders(conn)
         orders = fetch_orders(conn)
     return {"message": "Orders restored to original state", "count": len(orders), "orders": orders}
+
+
+class PreviewRequest(BaseModel):
+    voice_id: str
+    speed: float = 1.0
+    language: str = "auto"
+
+
+_preview_cache: OrderedDict[tuple, bytes] = OrderedDict()  # saves Cartesia credits on repeat clicks
+
+
+def _wav(pcm: bytes) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(config.TTS_SAMPLE_RATE)
+        w.writeframes(pcm)
+    return buf.getvalue()
+
+
+@app.post("/api/tts/preview")
+async def tts_preview(req: PreviewRequest):
+    """Short sample of a voice at a given speed, as audio/wav. Only the panel's voices are allowed."""
+    if req.voice_id not in tts.VOICES:
+        raise HTTPException(400, "Unknown voice")
+    speed = round(min(config.SPEED_MAX, max(config.SPEED_MIN, req.speed)), 2)
+    lang = "hi" if req.language in ("hi", "hinglish") else "en"
+    key = (req.voice_id, speed, lang)
+    if key not in _preview_cache:
+        try:
+            pcm = b"".join([c async for c in tts.synthesize(
+                app.state.http, prompts.PREVIEW_TEXT[lang], lang, req.voice_id, speed)])
+        except tts.TTSError as e:
+            raise HTTPException(502, f"Voice preview failed: {e}") from e
+        _preview_cache[key] = _wav(pcm)
+        while len(_preview_cache) > 64:
+            _preview_cache.popitem(last=False)
+    return Response(_preview_cache[key], media_type="audio/wav", headers={"Cache-Control": "no-store"})
 
 
 @app.websocket("/ws/call")

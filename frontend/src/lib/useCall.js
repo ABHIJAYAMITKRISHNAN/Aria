@@ -10,6 +10,7 @@ export function useCall() {
   const [tools, setTools] = useState([]) // {id, name, args, result, ts}
   const [handoff, setHandoff] = useState(null)
   const [ordersVersion, setOrdersVersion] = useState(0) // bumps when an order changes
+  const [applied, setApplied] = useState(null) // last settings_applied ack with changes
   const clientRef = useRef(null)
 
   const addError = useCallback((source, message) => {
@@ -52,6 +53,9 @@ export function useCall() {
         break
       case 'tool_call':
         setTools((t) => [...t, { id: crypto.randomUUID(), name: msg.name, args: msg.args, result: msg.result, ts: now() }])
+        break
+      case 'settings_applied':
+        if (msg.changed?.length) setApplied({ changed: msg.changed, at: Date.now() })
         break
       case 'orders_updated':
         setOrdersVersion((v) => v + 1)
@@ -96,8 +100,9 @@ export function useCall() {
   }, [onEvent, addError])
 
   const end = useCallback(() => clientRef.current?.end(), [])
+  const updateSettings = useCallback((wire) => clientRef.current?.updateSettings(wire) ?? false, [])
 
   useEffect(() => () => clientRef.current?.end(), [])
 
-  return { status, messages, errors, dismissError, tools, handoff, ordersVersion, start, end }
+  return { status, messages, errors, dismissError, tools, handoff, ordersVersion, applied, start, end, updateSettings }
 }
