@@ -97,7 +97,6 @@ export function useCall() {
       onEnded: (reason) => {
         clientRef.current = null
         setStatus('Idle')
-        if (reason !== 'disconnected') setRecordState((s) => (s === 'ready' ? s : 'pending'))
         const note = { silence: 'Call ended after no response.', handoff: 'Call transferred to a human agent.' }[reason]
         if (note) setMessages((m) => [...m, { id: crypto.randomUUID(), role: 'system', text: note, ts: now() }])
       },
@@ -109,6 +108,7 @@ export function useCall() {
       client.end()
       clientRef.current = null
       setStatus('Idle')
+      setRecordState((s) => (s === 'ready' ? s : 'none'))
       addError(e.message.includes('icrophone') ? 'microphone' : 'connection', e.message)
     }
   }, [onEvent, addError])

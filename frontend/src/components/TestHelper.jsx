@@ -4,6 +4,7 @@ import { apiUrl } from '../lib/api'
 export default function TestHelper({ ordersVersion }) {
   const [orders, setOrders] = useState([])
   const [error, setError] = useState(null)
+  const [loading, setLoading] = useState(true)
   const [resetting, setResetting] = useState(false)
 
   const load = useCallback(
@@ -11,7 +12,8 @@ export default function TestHelper({ ordersVersion }) {
       fetch(apiUrl('/api/orders'))
         .then((r) => (r.ok ? r.json() : Promise.reject()))
         .then((d) => { setOrders(d); setError(null) })
-        .catch(() => setError('Backend not reachable. Is it running?')),
+        .catch(() => setError('Backend not reachable. Is it running?'))
+        .finally(() => setLoading(false)),
     [],
   )
 
@@ -42,6 +44,11 @@ export default function TestHelper({ ordersVersion }) {
           </button>
         </div>
         {error && <p className="mb-3 rounded bg-red-50 p-3 text-sm text-red-700">{error}</p>}
+        {loading && orders.length === 0 && !error && (
+          <p className="mb-3 rounded bg-slate-50 p-3 text-sm text-slate-600" role="status">
+            Loading demo orders… If the backend was asleep, the first wake-up can take about a minute.
+          </p>
+        )}
         <div className="overflow-x-auto">
           <table className="w-full text-left text-sm">
             <thead className="text-slate-500">
