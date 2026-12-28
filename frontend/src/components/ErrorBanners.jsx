@@ -3,7 +3,7 @@ const LABEL = {
   connection: 'Connection',
   deepgram: 'Speech recognition (Deepgram)',
   groq: 'Language model (Groq)',
-  sarvam: 'Voice (Sarvam)',
+  cartesia: 'Voice (Cartesia)',
   server: 'Server',
 }
 

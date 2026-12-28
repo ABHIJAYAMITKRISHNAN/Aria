@@ -18,7 +18,7 @@ async def lifespan(app: FastAPI):
     init_db()
     if missing := config.missing_keys():
         log.warning("Missing API keys in .env: %s (voice calls will fail)", ", ".join(missing))
-    # One pooled client keeps TLS connections to Groq and Sarvam warm across turns.
+    # One pooled client keeps TLS connections to Groq and Cartesia warm across turns.
     app.state.http = httpx.AsyncClient(limits=httpx.Limits(max_keepalive_connections=20))
     yield
     await app.state.http.aclose()

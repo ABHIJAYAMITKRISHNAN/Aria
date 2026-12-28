@@ -17,7 +17,7 @@ export class CallClient {
     this.ended = false
   }
 
-  async start({ speaker, pace }) {
+  async start({ voiceId, speed }) {
     try {
       this.stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
@@ -47,7 +47,7 @@ export class CallClient {
 
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('Timed out connecting to the voice server.')), CONNECT_TIMEOUT_MS)
-      this.ws.onopen = () => this.ws.send(JSON.stringify({ type: 'start', speaker, pace }))
+      this.ws.onopen = () => this.ws.send(JSON.stringify({ type: 'start', voice_id: voiceId, speed }))
       this.ws.onerror = () => {}
       this.ws.onclose = () => {
         clearTimeout(timer)

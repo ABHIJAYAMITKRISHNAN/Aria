@@ -1,8 +1,8 @@
-"""One live voice call: browser mic -> Deepgram -> Groq -> Sarvam -> browser speaker.
+"""One live voice call: browser mic -> Deepgram -> Groq -> Cartesia -> browser speaker.
 
 Browser -> server messages
   binary                       PCM16 mono, 16 kHz mic audio
-  {"type":"start","speaker","pace"}   first message, starts the call
+  {"type":"start","voice_id","speed"}   first message, starts the call
   {"type":"playback_done","response_id"}  browser finished playing a response
   {"type":"end_call"}
 
@@ -37,7 +37,7 @@ from app import config, llm, prompts, stt, tts
 from app.text_utils import has_devanagari, sentence_chunks
 
 log = logging.getLogger("aria.call")
-SPEAKER_RE = re.compile(r"^[a-z]+_[a-z]+_[a-z_]+$")
+VOICE_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
 class EnergyMeter:
@@ -72,13 +72,14 @@ class CallSession:
         self.ws = ws
         self.http = http
         self.dg = None
-        self.speaker = config.SARVAM_DEFAULT_SPEAKER
-        self.pace = config.SARVAM_DEFAULT_PACE
+        self.voice_id = config.CARTESIA_DEFAULT_VOICE_ID
+        self.speed = config.CARTESIA_DEFAULT_SPEED
         self.lang = "en"                      # language of the customer's last utterance
         self.history: list[dict] = []
         self.state = "Listening"
         self.pending_final: list[str] = []    # final segments of the utterance in progress
         self.speech_end_t: float | None = None
+        self.final_t: float | None = None
         self.response_id = 0
         self.response_task: asyncio.Task | None = None
         self.end_after_response: int | None = None
@@ -148,10 +149,10 @@ class CallSession:
         msg = json.loads(await asyncio.wait_for(self.ws.receive_text(), timeout=10))
         if msg.get("type") != "start":
             raise RuntimeError("Expected a start message")
-        if isinstance(msg.get("speaker"), str) and SPEAKER_RE.match(msg["speaker"]):
-            self.speaker = msg["speaker"]
+        if isinstance(msg.get("voice_id"), str) and VOICE_ID_RE.match(msg["voice_id"]):
+            self.voice_id = msg["voice_id"]
         with contextlib.suppress(TypeError, ValueError):
-            self.pace = min(2.0, max(0.5, float(msg.get("pace", self.pace))))
+            self.speed = min(config.SPEED_MAX, max(config.SPEED_MIN, float(msg.get("speed", self.speed))))
         try:
             self.dg = await stt.connect_deepgram()
         except Exception as e:
@@ -214,7 +215,7 @@ class CallSession:
                 if msg.get("type") == "Results":
                     await self._on_results(msg)
                 elif msg.get("type") == "UtteranceEnd" and self.pending_final:
-                    await self._finish_utterance()
+                    await self._finish_utterance("UtteranceEnd")
         except Exception as e:
             if not self.closing:
                 await self.error("deepgram", f"Speech-to-text connection lost: {e}", fatal=True)
@@ -247,7 +248,7 @@ class CallSession:
             if is_final:
                 self.pending_final.append(text)
         if msg.get("speech_final") and self.pending_final:
-            await self._finish_utterance()
+            await self._finish_utterance("speech_final")
 
     def _is_real_speech(self, text: str, is_final: bool, confidence: float) -> bool:
         words = len(text.split())
@@ -255,7 +256,7 @@ class CallSession:
         loud_enough = self.energy.recent_mean() >= config.BARGE_IN_MIN_RMS
         return enough_words and loud_enough and confidence >= 0.5
 
-    async def _finish_utterance(self) -> None:
+    async def _finish_utterance(self, trigger: str = "") -> None:
         if self.response_task and not self.response_task.done():
             await self.interrupt()  # folds an unspoken earlier reply's text back in
         text = " ".join(self.pending_final).strip()
@@ -267,6 +268,8 @@ class CallSession:
         # includes Deepgram's endpointing wait, falling back to now if none is recent.
         voiced = self.energy.last_voiced_t
         self.speech_end_t = voiced if 0 < now - voiced < 3 else now
+        self.final_t = now
+        log.info("utterance ended by %s, %d ms after last loud mic frame", trigger, (now - self.speech_end_t) * 1000)
         self.lang = "hi" if has_devanagari(text) else "en"
         await self.send({"type": "transcript", "role": "user", "text": text, "final": True})
         self.start_response(user_text=text)
@@ -333,9 +336,9 @@ class CallSession:
                 yield prompts.LLM_FAILURE[self.lang]
 
     async def _tts_into(self, sentence: str, out: asyncio.Queue) -> None:
-        lang_code = "hi-IN" if has_devanagari(sentence) or self.lang == "hi" else "en-IN"
+        language = "hi" if has_devanagari(sentence) or self.lang == "hi" else "en"
         try:
-            async for pcm in tts.synthesize(self.http, sentence, lang_code, self.speaker, self.pace):
+            async for pcm in tts.synthesize(self.http, sentence, language, self.voice_id, self.speed):
                 await out.put(pcm)
         except Exception as e:  # report, keep the call alive
             await out.put(e)
@@ -361,20 +364,26 @@ class CallSession:
                 await ordered.put(None)
 
         producer = asyncio.create_task(produce())
+        first_sentence_t: float | None = None
         interrupted = False
         try:
             while (item := await ordered.get()) is not None:
                 sentence, q = item
+                first_sentence_t = first_sentence_t or time.perf_counter()
                 await self.send({"type": "assistant_text", "response_id": rid, "text": sentence})
                 spoken.append(sentence)
                 while (chunk := await q.get()) is not None:
                     if isinstance(chunk, Exception):
-                        await self.error("sarvam", f"Text-to-speech failed: {chunk}")
+                        await self.error("cartesia", f"Text-to-speech failed: {chunk}")
                         continue
                     if not first_audio:
                         first_audio = True
                         if user_text and self.speech_end_t:
-                            ms = round((time.perf_counter() - self.speech_end_t) * 1000)
+                            t = time.perf_counter()
+                            ms = round((t - self.speech_end_t) * 1000)
+                            log.info("turn %d latency %d ms = STT endpointing %d + LLM first sentence %d + TTS first byte %d",
+                                     rid, ms, (self.final_t - self.speech_end_t) * 1000,
+                                     (first_sentence_t - self.final_t) * 1000, (t - first_sentence_t) * 1000)
                             await self.send({"type": "metrics", "response_id": rid, "response_time_ms": ms})
                         await self.set_state("Speaking")
                     await self.send_audio(rid, chunk)
