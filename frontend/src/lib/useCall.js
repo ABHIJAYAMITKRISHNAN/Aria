@@ -11,6 +11,9 @@ export function useCall() {
   const [handoff, setHandoff] = useState(null)
   const [ordersVersion, setOrdersVersion] = useState(0) // bumps when an order changes
   const [applied, setApplied] = useState(null) // last settings_applied ack with changes
+  const [record, setRecord] = useState(null) // post-call structured record (call_record event)
+  const [recordState, setRecordState] = useState('none') // none | pending | ready | missing
+  const [historyVersion, setHistoryVersion] = useState(0)
   const clientRef = useRef(null)
 
   const addError = useCallback((source, message) => {
@@ -77,13 +80,24 @@ export function useCall() {
     setMessages([])
     setTools([])
     setHandoff(null)
+    setRecord(null)
+    setRecordState('none')
     setStatus('Connecting')
     const client = new CallClient({
       onEvent,
       onError: (e) => addError(e.source, e.message),
+      onRecordPending: () => setRecordState((s) => (s === 'ready' ? s : 'pending')),
+      onRecord: (call) => {
+        setRecord(call)
+        setRecordState('ready')
+        setHistoryVersion((v) => v + 1)
+      },
+      onRecordTimeout: () => setRecordState((s) => (s === 'pending' ? 'missing' : s)),
+      onSocketClosed: () => setRecordState((s) => (s === 'pending' ? 'missing' : s)),
       onEnded: (reason) => {
         clientRef.current = null
         setStatus('Idle')
+        if (reason !== 'disconnected') setRecordState((s) => (s === 'ready' ? s : 'pending'))
         const note = { silence: 'Call ended after no response.', handoff: 'Call transferred to a human agent.' }[reason]
         if (note) setMessages((m) => [...m, { id: crypto.randomUUID(), role: 'system', text: note, ts: now() }])
       },
@@ -104,5 +118,8 @@ export function useCall() {
 
   useEffect(() => () => clientRef.current?.end(), [])
 
-  return { status, messages, errors, dismissError, tools, handoff, ordersVersion, applied, start, end, updateSettings }
+  return {
+    status, messages, errors, dismissError, tools, handoff, ordersVersion, applied,
+    record, recordState, historyVersion, start, end, updateSettings,
+  }
 }

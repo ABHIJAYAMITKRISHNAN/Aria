@@ -57,11 +57,15 @@ export default function VoiceControlPanel({ settings, update, reset, inCall, app
       const r = await fetch('/api/tts/preview', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ voice_id: voiceId, speed: settings.speed, language: settings.language }),
+        // Rendered at 1.0; speed is applied here exactly as during calls (pitch-preserving).
+        body: JSON.stringify({ voice_id: voiceId, speed: 1.0, language: settings.language }),
       })
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `HTTP ${r.status}`)
       const url = URL.createObjectURL(await r.blob())
       const audio = new Audio(url)
+      audio.preservesPitch = true
+      audio.webkitPreservesPitch = true
+      audio.playbackRate = settings.speed
       audioRef.current = audio
       audio.onended = audio.onerror = () => { URL.revokeObjectURL(url); setPreviewing(null) }
       await audio.play()

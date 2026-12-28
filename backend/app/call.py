@@ -16,6 +16,7 @@ Server -> browser messages
   {"type":"assistant_text","response_id","text"}   a sentence as it starts playing
   {"type":"assistant_done","response_id","interrupted"}
   {"type":"metrics","response_id","response_time_ms"}
+  {"type":"segment_end","response_id"}  one sentence's audio is complete (browser may play it as a clip)
   {"type":"audio_end","response_id"}  no more audio for this response
   {"type":"stop_audio","response_id"} barge-in: drop queued audio now
   {"type":"settings_applied","settings","changed"}  ack for start/update_settings
@@ -24,6 +25,7 @@ Server -> browser messages
   {"type":"handoff","customer_name","order_id","reason","summary"}
   {"type":"error","source","message","fatal"}
   {"type":"call_ended","reason"}
+  {"type":"call_record","call"}       structured post-call record, saved to SQLite
 """
 import asyncio
 import contextlib
@@ -33,17 +35,23 @@ import math
 import re
 import struct
 import time
+from datetime import datetime, timezone
 from array import array
 from collections import deque
 
 import httpx
 from fastapi import WebSocket, WebSocketDisconnect
 
-from app import config, llm, prompts, stt, tts
+from app import config, llm, prompts, records, stt, tts
+from app.db import get_conn, insert_call
 from app.tools import TOOL_SCHEMAS, ToolContext, run_tool
 from app.text_utils import has_devanagari, is_hindi_or_hinglish, sentence_chunks
 
 log = logging.getLogger("aria.call")
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 LANGUAGE_MODES = {"auto", "en", "hi", "hinglish"}
 TONES = {"friendly", "formal", "empathetic"}
 REPLY_LENGTHS = {"short", "detailed"}
@@ -114,6 +122,14 @@ class CallSession:
         self.finalize_sent_t: float | None = None  # when we last asked Deepgram to flush
         self.closed = False
         self.closing = False                  # set as soon as hang-up starts
+        self.ending = False                   # call is over; record being saved
+        # Post-call record inputs (all from real session state).
+        self.started_at: str | None = None
+        self._started_perf = 0.0
+        self.transcript: list[dict] = []
+        self.tool_log: list[dict] = []
+        self.response_times: list[int] = []
+        self._record_task: asyncio.Task | None = None
         self._reported_errors: set[tuple[str, str]] = set()
         self._send_lock = asyncio.Lock()
 
@@ -163,12 +179,16 @@ class CallSession:
         await self.send({"type": "ready", "sample_rate": config.TTS_SAMPLE_RATE})
         await self.send({"type": "settings_applied", "settings": self.settings(), "changed": []})
         await self.send({"type": "status", "status": "Listening"})
+        self.started_at, self._started_perf = _now_iso(), time.perf_counter()
         self.start_response(fixed=prompts.GREETING)
         try:
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         finally:
             for t in tasks:
                 t.cancel()
+            # Tab closed / network drop: still keep the record (no-op if already saved).
+            with contextlib.suppress(Exception):
+                await self._save_record("disconnected")
             await self._close()
 
     async def _handshake(self) -> None:
@@ -228,8 +248,42 @@ class CallSession:
             await self.ws.close()
 
     async def _end_call(self, reason: str) -> None:
+        if self.ending:
+            return
+        self.ending = True
+        for t in (self.response_task, self.silence_task):
+            if t and not t.done():
+                t.cancel()
         await self.send({"type": "call_ended", "reason": reason})
+        await self._save_record(reason)
         await self._close()
+
+    async def _save_record(self, reason: str) -> None:
+        """Build, persist and emit the structured post-call record exactly once. Runs in its
+        own shielded task so tearing down the call can't cancel it halfway."""
+        if not self.started_at:
+            return  # call never got going (handshake failed): nothing to record
+        if self._record_task is None:
+            self._record_task = asyncio.create_task(self._build_and_save(reason))
+        await asyncio.shield(self._record_task)
+
+    async def _build_and_save(self, reason: str) -> None:
+        try:
+            record, source = await records.build_record(
+                self.http, transcript=self.transcript, tool_calls=self.tool_log,
+                handoff=self.tool_ctx.handoff, settings=self.settings(), end_reason=reason)
+            avg = round(sum(self.response_times) / len(self.response_times)) if self.response_times else None
+            with get_conn() as conn:
+                saved = insert_call(
+                    conn, started_at=self.started_at, ended_at=_now_iso(),
+                    duration_s=round(time.perf_counter() - self._started_perf, 1), end_reason=reason,
+                    record=record, transcript=self.transcript, tool_calls=self.tool_log,
+                    handoff=self.tool_ctx.handoff, avg_response_ms=avg, extraction=source)
+            log.info("saved %s (%s, extraction=%s)", saved["call_id"], reason, source)
+            await self.send({"type": "call_record", "call": saved})
+        except Exception as e:
+            log.exception("could not save call record")
+            await self.error("server", f"Could not save the call record: {e}")
 
     # ---------- inbound loops ----------
     async def _client_loop(self) -> None:
@@ -293,7 +347,7 @@ class CallSession:
         quiet_s = config.LOCAL_ENDPOINT_MS / 1000
         while True:
             await asyncio.sleep(0.05)
-            if self.state != "Listening" or not (self.pending_final or self.interim_text):
+            if self.ending or self.state != "Listening" or not (self.pending_final or self.interim_text):
                 continue
             if self.response_task and not self.response_task.done():
                 continue
@@ -314,6 +368,8 @@ class CallSession:
 
     # ---------- speech handling ----------
     async def _on_results(self, msg: dict) -> None:
+        if self.ending:
+            return
         alt = (msg.get("channel", {}).get("alternatives") or [{}])[0]
         text = (alt.get("transcript") or "").strip()
         is_final = bool(msg.get("is_final"))
@@ -373,6 +429,7 @@ class CallSession:
         if self.language_mode == "auto":
             self.lang = "hi" if is_hindi_or_hinglish(text) else "en"
         await self.send({"type": "transcript", "role": "user", "text": text, "final": True})
+        self.transcript.append({"role": "user", "text": text, "ts": _now_iso()})
         self.start_response(user_text=text)
 
     async def interrupt(self) -> None:
@@ -402,7 +459,7 @@ class CallSession:
 
     async def _silence_timer(self) -> None:
         await asyncio.sleep(config.SILENCE_TIMEOUT_S)
-        if self.pending_final or self.interim_text or self.state != "Listening":
+        if self.ending or self.pending_final or self.interim_text or self.state != "Listening":
             return
         self.silence_task = None
         if self.silence_stage == 0:
@@ -483,6 +540,7 @@ class CallSession:
                 args = None
             result = run_tool(self.tool_ctx, call.name, args)
             log.info("tool %s(%s) -> %s", call.name, args, result.get("error") or "ok")
+            self.tool_log.append({"name": call.name, "args": args, "result": result, "ts": _now_iso()})
             await self.send({"type": "tool_call", "response_id": rid, "name": call.name,
                              "args": args, "result": result})
             results.append((call, result))
@@ -518,7 +576,12 @@ class CallSession:
         first_audio = False
         ordered: asyncio.Queue = asyncio.Queue(maxsize=2)  # TTS lookahead of ~2 sentences
         tts_tasks: list[asyncio.Task] = []
-        voice_id, speed = self.voice_id, self.speed  # fixed for this reply; changes apply to the next
+        # Voice is fixed for this reply (changes apply to the next). Cartesia always renders at
+        # 1.0: the Speed setting is applied in the browser with pitch-preserving playback, because
+        # Cartesia's own speed control only changes full-sentence duration by ~3-8%.
+        voice_id, speed = self.voice_id, 1.0
+        reply_started_at: str | None = None
+        reply_ms: int | None = None
 
         async def produce():
             try:
@@ -536,6 +599,7 @@ class CallSession:
             while (item := await ordered.get()) is not None:
                 sentence, q = item
                 first_sentence_t = first_sentence_t or time.perf_counter()
+                reply_started_at = reply_started_at or _now_iso()
                 await self.send({"type": "assistant_text", "response_id": rid, "text": sentence})
                 spoken.append(sentence)
                 while (chunk := await q.get()) is not None:
@@ -551,8 +615,11 @@ class CallSession:
                                      rid, ms, (self.final_t - self.speech_end_t) * 1000,
                                      (first_sentence_t - self.final_t) * 1000, (t - first_sentence_t) * 1000)
                             await self.send({"type": "metrics", "response_id": rid, "response_time_ms": ms})
+                            reply_ms = ms
+                            self.response_times.append(ms)
                         await self.set_state("Speaking")
                     await self.send_audio(rid, chunk)
+                await self.send({"type": "segment_end", "response_id": rid})
         except asyncio.CancelledError:
             interrupted = True
             raise
@@ -562,6 +629,9 @@ class CallSession:
                 t.cancel()
             if spoken:
                 self.history.append({"role": "assistant", "content": " ".join(spoken)})
+                self.transcript.append({"role": "assistant", "text": " ".join(spoken),
+                                        "ts": reply_started_at or _now_iso(), "response_time_ms": reply_ms,
+                                        "interrupted": interrupted})
             elif user_text and interrupted and self.history and self.history[-1]["content"] == user_text:
                 # Cut off before saying anything: merge this text with the continuing speech.
                 self.history.pop()

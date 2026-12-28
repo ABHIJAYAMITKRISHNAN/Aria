@@ -12,7 +12,7 @@ from pydantic import BaseModel
 
 from app import config, prompts, tts
 from app.call import CallSession
-from app.db import fetch_orders, get_conn, init_db, reset_orders
+from app.db import fetch_orders, get_call, get_conn, init_db, list_calls, reset_orders
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("aria")
@@ -56,6 +56,22 @@ def reset():
         reset_orders(conn)
         orders = fetch_orders(conn)
     return {"message": "Orders restored to original state", "count": len(orders), "orders": orders}
+
+
+@app.get("/api/calls")
+def calls_list():
+    """Past calls, newest first (summary fields only)."""
+    with get_conn() as conn:
+        return list_calls(conn)
+
+
+@app.get("/api/calls/{call_id}")
+def call_detail(call_id: str):
+    with get_conn() as conn:
+        call = get_call(conn, call_id)
+    if not call:
+        raise HTTPException(404, "Call not found")
+    return call
 
 
 class PreviewRequest(BaseModel):
