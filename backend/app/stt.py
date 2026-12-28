@@ -32,3 +32,5 @@ async def connect_deepgram():
 
 KEEPALIVE = json.dumps({"type": "KeepAlive"})
 CLOSE_STREAM = json.dumps({"type": "CloseStream"})
+# Flush buffered audio now; Deepgram replies with a final result marked from_finalize.
+FINALIZE = json.dumps({"type": "Finalize"})

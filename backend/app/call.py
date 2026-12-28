@@ -2,7 +2,7 @@
 
 Browser -> server messages
   binary                       PCM16 mono, 16 kHz mic audio
-  {"type":"start","voice_id","speed"}   first message, starts the call
+  {"type":"start","voice_id","speed","language","custom_instructions"}   first message
   {"type":"playback_done","response_id"}  browser finished playing a response
   {"type":"end_call"}
 
@@ -16,6 +16,9 @@ Server -> browser messages
   {"type":"metrics","response_id","response_time_ms"}
   {"type":"audio_end","response_id"}  no more audio for this response
   {"type":"stop_audio","response_id"} barge-in: drop queued audio now
+  {"type":"tool_call","name","args","result"}   a tool the LLM ran (for the Tools Used feed)
+  {"type":"orders_updated"}            an order changed in SQLite (UI refreshes)
+  {"type":"handoff","customer_name","order_id","reason","summary"}
   {"type":"error","source","message","fatal"}
   {"type":"call_ended","reason"}
 """
@@ -34,9 +37,11 @@ import httpx
 from fastapi import WebSocket, WebSocketDisconnect
 
 from app import config, llm, prompts, stt, tts
-from app.text_utils import has_devanagari, sentence_chunks
+from app.tools import TOOL_SCHEMAS, ToolContext, run_tool
+from app.text_utils import has_devanagari, is_hindi_or_hinglish, sentence_chunks
 
 log = logging.getLogger("aria.call")
+LANGUAGE_MODES = {"auto", "en", "hi", "hinglish"}
 VOICE_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
@@ -78,6 +83,10 @@ class CallSession:
         self.voice_id = config.CARTESIA_DEFAULT_VOICE_ID
         self.speed = config.CARTESIA_DEFAULT_SPEED
         self.lang = "en"                      # language of the customer's last utterance
+        self.language_mode = "auto"           # or a fixed language chosen in the UI
+        self.custom_instructions = ""
+        self.tool_ctx = ToolContext()
+        self.end_reason = "silence"
         self.history: list[dict] = []
         self.state = "Listening"
         self.pending_final: list[str] = []    # final segments of the utterance in progress
@@ -95,6 +104,7 @@ class CallSession:
         self.last_voiced_audio_s = 0.0
         self.transcribed_until = 0.0          # Deepgram has returned results up to here
         self.consumed_until = 0.0             # audio before this already belongs to a finished turn
+        self.finalize_sent_t: float | None = None  # when we last asked Deepgram to flush
         self.closed = False
         self.closing = False                  # set as soon as hang-up starts
         self._reported_errors: set[tuple[str, str]] = set()
@@ -163,6 +173,12 @@ class CallSession:
             self.voice_id = msg["voice_id"]
         with contextlib.suppress(TypeError, ValueError):
             self.speed = min(config.SPEED_MAX, max(config.SPEED_MIN, float(msg.get("speed", self.speed))))
+        if msg.get("language") in LANGUAGE_MODES:
+            self.language_mode = msg["language"]
+            if self.language_mode != "auto":
+                self.lang = "en" if self.language_mode == "en" else "hi"
+        if isinstance(msg.get("custom_instructions"), str):
+            self.custom_instructions = msg["custom_instructions"][:2000]
         try:
             self.dg = await stt.connect_deepgram()
         except Exception as e:
@@ -216,7 +232,7 @@ class CallSession:
             if self.response_task and not self.response_task.done():
                 return  # still generating; a later audio_end will follow
             if self.end_after_response == self.response_id:
-                await self._end_call("silence")
+                await self._end_call(self.end_reason)
                 return
             await self.set_state("Listening")
             self._arm_silence()
@@ -238,8 +254,9 @@ class CallSession:
 
     async def _endpoint_loop(self) -> None:
         """End the turn after LOCAL_ENDPOINT_MS of mic quiet, without waiting for Deepgram's
-        speech_final / UtteranceEnd. Waits until Deepgram has transcribed past the last voiced
-        audio so trailing words are not cut off."""
+        speech_final / UtteranceEnd. After the quiet period we send Deepgram a Finalize so it
+        flushes its buffer; the turn ends when that final result arrives (see _on_results), or
+        here once Deepgram has transcribed past the last voiced audio, so no words are cut off."""
         quiet_s = config.LOCAL_ENDPOINT_MS / 1000
         while True:
             await asyncio.sleep(0.05)
@@ -249,9 +266,12 @@ class CallSession:
                 continue
             if time.perf_counter() - self.energy.last_voiced_t < quiet_s:
                 continue
-            if self.transcribed_until < self.last_voiced_audio_s:
-                continue
-            await self._finish_utterance("local_silence", include_interim=True)
+            if self.finalize_sent_t is None or self.energy.last_voiced_t > self.finalize_sent_t:
+                self.finalize_sent_t = time.perf_counter()
+                with contextlib.suppress(Exception):
+                    await self.dg.send(stt.FINALIZE)
+            if self.transcribed_until >= self.last_voiced_audio_s:
+                await self._finish_utterance("local_silence", include_interim=True)
 
     async def _keepalive_loop(self) -> None:
         while True:
@@ -290,6 +310,8 @@ class CallSession:
                 self.interim_text = text
         if msg.get("speech_final") and self.pending_final:
             await self._finish_utterance("speech_final")
+        elif msg.get("from_finalize") and (self.pending_final or self.interim_text):
+            await self._finish_utterance("finalize", include_interim=True)
 
     def _is_real_speech(self, text: str, is_final: bool, confidence: float) -> bool:
         words = len(text.split())
@@ -304,6 +326,7 @@ class CallSession:
         text = " ".join(p for p in parts if p).strip()
         self.pending_final = []
         self.interim_text = ""
+        self.finalize_sent_t = None
         self.consumed_until = max(self.consumed_until, self.transcribed_until)
         if not text:
             return
@@ -314,7 +337,8 @@ class CallSession:
         self.speech_end_t = voiced if 0 < now - voiced < 3 else now
         self.final_t = now
         log.info("utterance ended by %s, %d ms after last loud mic frame", trigger, (now - self.speech_end_t) * 1000)
-        self.lang = "hi" if has_devanagari(text) else "en"
+        if self.language_mode == "auto":
+            self.lang = "hi" if is_hindi_or_hinglish(text) else "en"
         await self.send({"type": "transcript", "role": "user", "text": text, "final": True})
         self.start_response(user_text=text)
 
@@ -327,6 +351,9 @@ class CallSession:
                 await task
         if was_speaking or task:
             await self.send({"type": "stop_audio", "response_id": self.response_id})
+        if self.end_reason == "handoff" and self.end_after_response:
+            asyncio.create_task(self._end_call("handoff"))  # transfer already arranged
+            return
         self.end_after_response = None
         await self.set_state("Listening")
 
@@ -349,6 +376,7 @@ class CallSession:
             self.silence_stage = 1
             self.start_response(fixed=prompts.SILENCE_CHECK_IN)
         else:
+            self.end_reason = "silence"
             self.start_response(fixed=prompts.SILENCE_GOODBYE, end_call=True)
 
     # ---------- responses ----------
@@ -363,21 +391,80 @@ class CallSession:
         self.response_task = asyncio.create_task(
             self._respond(self.response_id, user_text, fixed[self.lang] if fixed else None))
 
-    async def _sentences(self, user_text: str | None, fixed_text: str | None):
+    def _history_window(self) -> list[dict]:
+        """Recent history, trimmed so it never starts mid tool-call exchange."""
+        window = self.history[-config.MAX_HISTORY_MESSAGES:]
+        while window and window[0]["role"] != "user":
+            window = window[1:]
+        return window
+
+    async def _sentences(self, rid: int, user_text: str | None, fixed_text: str | None):
         if fixed_text:
             yield fixed_text
             return
-        messages = [{"role": "system", "content": prompts.SYSTEM_PROMPT},
-                    *self.history[-config.MAX_HISTORY_MESSAGES:]]
+        # Context for code-level checks (e.g. cancel needs Aria's repeat + the customer's yes).
+        prior = [m for m in self.history[:-1] if m["role"] == "assistant" and m.get("content")]
+        self.tool_ctx.last_user_text = user_text or ""
+        self.tool_ctx.last_assistant_text = prior[-1]["content"] if prior else ""
+        system = prompts.build_system_prompt(self.language_mode, self.custom_instructions)
         produced = False
         try:
-            async for sentence in sentence_chunks(llm.stream_reply(self.http, messages)):
-                produced = True
-                yield sentence
+            for _step in range(config.MAX_TOOL_STEPS):
+                messages = [{"role": "system", "content": system}, *self._history_window()]
+                tool_calls: list[llm.ToolCall] = []
+
+                async def tokens():
+                    async for ev in llm.stream_reply(self.http, messages, TOOL_SCHEMAS):
+                        if isinstance(ev, str):
+                            yield ev
+                        else:
+                            tool_calls.extend(ev)
+
+                step_produced = False
+                async for sentence in sentence_chunks(tokens()):
+                    produced = step_produced = True
+                    yield sentence
+                if not tool_calls:
+                    if self.end_reason == "handoff" and not step_produced:
+                        yield prompts.HANDOFF_FALLBACK[self.lang]  # model went quiet after transferring
+                    return
+                if not produced:  # keep the line alive while tools + the next LLM call run
+                    produced = True
+                    yield prompts.TOOL_FILLER[self.lang]
+                await self._run_tools(rid, tool_calls)
+            yield prompts.LLM_FAILURE[self.lang]  # too many tool rounds
         except (llm.LLMError, httpx.HTTPError, json.JSONDecodeError) as e:
             await self.error("groq", f"Language model failed: {e}")
-            if not produced:
+            if self.end_reason == "handoff":
+                yield prompts.HANDOFF_FALLBACK[self.lang]
+            elif not produced:
                 yield prompts.LLM_FAILURE[self.lang]
+
+    async def _run_tools(self, rid: int, calls: list["llm.ToolCall"]) -> None:
+        results = []
+        for call in calls:
+            try:
+                args = json.loads(call.arguments or "{}")
+            except json.JSONDecodeError:
+                args = None
+            result = run_tool(self.tool_ctx, call.name, args)
+            log.info("tool %s(%s) -> %s", call.name, args, result.get("error") or "ok")
+            await self.send({"type": "tool_call", "response_id": rid, "name": call.name,
+                             "args": args, "result": result})
+            results.append((call, result))
+        # Append the exchange atomically so history never holds a call without its result.
+        self.history.append({"role": "assistant", "content": "",
+                             "tool_calls": [c.as_message_part() for c in calls]})
+        for call, result in results:
+            self.history.append({"role": "tool", "tool_call_id": call.id,
+                                 "content": json.dumps(result, ensure_ascii=False)})
+        if self.tool_ctx.orders_changed:
+            self.tool_ctx.orders_changed = False
+            await self.send({"type": "orders_updated"})
+        if self.tool_ctx.handoff and self.end_reason != "handoff":
+            await self.send({"type": "handoff", **self.tool_ctx.handoff})
+            self.end_reason = "handoff"
+            self.end_after_response = rid  # hang up once the goodbye has played
 
     async def _tts_into(self, sentence: str, out: asyncio.Queue) -> None:
         language = "hi" if has_devanagari(sentence) or self.lang == "hi" else "en"
@@ -400,7 +487,7 @@ class CallSession:
 
         async def produce():
             try:
-                async for sentence in self._sentences(user_text, fixed_text):
+                async for sentence in self._sentences(rid, user_text, fixed_text):
                     q: asyncio.Queue = asyncio.Queue()
                     tts_tasks.append(asyncio.create_task(self._tts_into(sentence, q)))
                     await ordered.put((sentence, q))
@@ -454,4 +541,4 @@ class CallSession:
         """Hang up even if the browser never reports that the goodbye finished."""
         await asyncio.sleep(seconds)
         if not self.closed:
-            await self._end_call("silence")
+            await self._end_call(self.end_reason)

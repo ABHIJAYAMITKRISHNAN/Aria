@@ -10,8 +10,21 @@ MIN_CHUNK_CHARS = 6
 SOFT_SPLIT_CHARS = 140  # split long run-on sentences at a comma
 
 
+# Common Hindi words written in Latin script (romanised Hinglish).
+_ROMAN_HINDI = re.compile(
+    r"\b(mera|meri|mere|mujhe|aap|aapka|aapki|kya|kab|kahan|kaise|kyun|hai|hain|nahi|nahin|"
+    r"haan|chahiye|karna|karo|kijiye|batao|bataiye|abhi|kitna|kitne|wala|wali|bhai|ji)\b",
+    re.IGNORECASE,
+)
+
+
 def has_devanagari(text: str) -> bool:
     return bool(_DEVANAGARI.search(text))
+
+
+def is_hindi_or_hinglish(text: str) -> bool:
+    """Devanagari, or at least two common romanised Hindi words."""
+    return has_devanagari(text) or len(_ROMAN_HINDI.findall(text)) >= 2
 
 
 def clean_for_speech(text: str) -> str:

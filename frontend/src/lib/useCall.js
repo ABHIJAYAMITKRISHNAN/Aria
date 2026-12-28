@@ -7,6 +7,9 @@ export function useCall() {
   const [status, setStatus] = useState('Idle')
   const [messages, setMessages] = useState([]) // {id, role, text, ts, final, responseTimeMs, interrupted}
   const [errors, setErrors] = useState([])
+  const [tools, setTools] = useState([]) // {id, name, args, result, ts}
+  const [handoff, setHandoff] = useState(null)
+  const [ordersVersion, setOrdersVersion] = useState(0) // bumps when an order changes
   const clientRef = useRef(null)
 
   const addError = useCallback((source, message) => {
@@ -47,6 +50,15 @@ export function useCall() {
           setMessages((m) => m.map((x) => (x.responseId === msg.response_id ? { ...x, interrupted: true } : x)))
         }
         break
+      case 'tool_call':
+        setTools((t) => [...t, { id: crypto.randomUUID(), name: msg.name, args: msg.args, result: msg.result, ts: now() }])
+        break
+      case 'orders_updated':
+        setOrdersVersion((v) => v + 1)
+        break
+      case 'handoff':
+        setHandoff({ ...msg, ts: now() })
+        break
       case 'stop_audio':
         setMessages((m) => m.map((x) => (x.responseId === msg.response_id ? { ...x, interrupted: true } : x)))
         break
@@ -59,6 +71,8 @@ export function useCall() {
     if (clientRef.current) return
     setErrors([])
     setMessages([])
+    setTools([])
+    setHandoff(null)
     setStatus('Connecting')
     const client = new CallClient({
       onEvent,
@@ -66,9 +80,8 @@ export function useCall() {
       onEnded: (reason) => {
         clientRef.current = null
         setStatus('Idle')
-        if (reason === 'silence') {
-          setMessages((m) => [...m, { id: crypto.randomUUID(), role: 'system', text: 'Call ended after no response.', ts: now() }])
-        }
+        const note = { silence: 'Call ended after no response.', handoff: 'Call transferred to a human agent.' }[reason]
+        if (note) setMessages((m) => [...m, { id: crypto.randomUUID(), role: 'system', text: note, ts: now() }])
       },
     })
     clientRef.current = client
@@ -86,5 +99,5 @@ export function useCall() {
 
   useEffect(() => () => clientRef.current?.end(), [])
 
-  return { status, messages, errors, dismissError, start, end }
+  return { status, messages, errors, dismissError, tools, handoff, ordersVersion, start, end }
 }

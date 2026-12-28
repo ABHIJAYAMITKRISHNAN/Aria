@@ -47,7 +47,8 @@ BARGE_IN_MIN_RMS = _f("BARGE_IN_MIN_RMS", 0.015)
 # leaving only the slower UtteranceEnd (>=1 s). Frames under ENDPOINT_MIN_RMS count as quiet.
 LOCAL_ENDPOINT_MS = _f("LOCAL_ENDPOINT_MS", 500)
 ENDPOINT_MIN_RMS = _f("ENDPOINT_MIN_RMS", 0.008)
-MAX_HISTORY_MESSAGES = 20
+MAX_HISTORY_MESSAGES = 30
+MAX_TOOL_STEPS = 4
 
 
 def missing_keys() -> list[str]:

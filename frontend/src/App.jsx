@@ -1,5 +1,4 @@
 import CallPanel from './components/CallPanel'
-import OrdersPanel from './components/OrdersPanel'
 
 export default function App() {
   return (
@@ -10,7 +9,6 @@ export default function App() {
           <p className="text-sm text-slate-500">Aura Skincare AI Voice Support Agent</p>
         </header>
         <CallPanel />
-        <OrdersPanel />
       </div>
     </main>
   )
